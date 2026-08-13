@@ -13,51 +13,17 @@ import {
     TextInput,
     KeyboardAvoidingView,
     Keyboard,
-    Platform,
 } from 'react-native';
 import TextInputState from 'react-native/Libraries/Components/TextInput/TextInputState';
-
-const isIOS = Platform.OS === 'ios';
-
-let debounce;
-
-if (isIOS) {
-    debounce = function(func, wait) {
-        wait = wait || 0;
-        let id, count;
-        let action = function(event) {
-            if (count) {
-                count--;
-                id = requestAnimationFrame(() => action.call(this, event));
-            } else {
-                func.call(this, event);
-            }
-        };
-        return function({ ...event }) {
-            cancelAnimationFrame(id);
-            count = wait;
-            action.call(this, event);
-        };
-    };
-} else {
-    debounce = function(func, wait) {
-        wait = wait || 0;
-        let id, count;
-        let action = function(event) {
-            if (count) {
-                count--;
-                id = setTimeout(() => action.call(this, event));
-            } else {
-                func.call(this, event);
-            }
-        };
-        return function({ ...event }) {
-            clearTimeout(id);
-            count = wait;
-            action.call(this, event);
-        };
-    };
-}
+import {
+    isIOS,
+    debounce,
+    getEventTarget,
+    getProps,
+    chainHandler,
+    deferHandler,
+    cloneComponent,
+} from './utils';
 
 export default class extends Component {
     static propTypes = {
@@ -171,53 +137,40 @@ export default class extends Component {
         if (isArray(Component)) {
             return Component.map(subComponent => this._cloneDeepComponents(subComponent));
         } else if (Component && Component.props && Component.props.children) {
-            const newComponent = { ...Component };
-            newComponent.props = { ...Component.props };
+            const newComponent = cloneComponent(Component);
             newComponent.props.children = this._cloneDeepComponents(Component.props.children);
             return newComponent;
         } else if (Component && Component.props && Component.props.multiline) {
-            const newComponent = { ...Component };
-            newComponent.props = { ...Component.props };
-            return this._addMultilineHandle(newComponent);
+            return this._addMultilineHandle(cloneComponent(Component));
         } else {
             return Component;
         }
     }
 
     _addMultilineHandle(Component) {
-        const onChange = Component.props.onChange;
-        const onSelectionChange = Component.props.onSelectionChange;
-        const onContentSizeChange = Component.props.onContentSizeChange;
+        const { onChange, onSelectionChange, onContentSizeChange } = Component.props;
 
-        Component.props.onChange = (event) => {
-            this._onChange(event);
-            onChange &&
-            onChange(event);
-        };
+        Component.props.onChange = chainHandler(this._onChange, onChange);
 
-        Component.props.onSelectionChange = ({ ...event }) => {
-            if (isIOS) {
-                // 确保处理代码在 onChange 之后执行
-                // release 版本必须使用 requestAnimationFrame
-                requestAnimationFrame(() => this._onSelectionChange(event));
-            } else {
-                setTimeout(() => this._onSelectionChange(event));
-            }
-            onSelectionChange &&
-            onSelectionChange(event);
-        };
+        // onSelectionChange 的处理代码必须延迟到 onChange 之后执行
+        Component.props.onSelectionChange = chainHandler(deferHandler(this._onSelectionChange), onSelectionChange);
 
-        Component.props.onContentSizeChange = ({ ...event }) => {
-            this._onContentSizeChange(event);
-            onContentSizeChange &&
-            onContentSizeChange(event);
-        };
+        Component.props.onContentSizeChange = chainHandler(this._onContentSizeChange, onContentSizeChange);
 
         return Component;
     }
 
     _getInputInfo(target) {
         return this._inputInfoMap[target] = this._inputInfoMap[target] || {};
+    }
+
+    // 获取当前事件对应的 TextInput 信息，并确保其中缓存了文本内容
+    _getInputInfoFromEvent(event, cacheText) {
+        const inputInfo = this._getInputInfo(getEventTarget(event));
+        if (cacheText && inputInfo.text === undefined) {
+            inputInfo.text = getProps(event._targetInst).value;
+        }
+        return inputInfo;
     }
 
     _measureCursorPosition(text, width, callback) {
@@ -314,7 +267,7 @@ export default class extends Component {
 
     // 这个方法是为了防止 ScrollView 在滑动结束后触发 TextInput 的 focus 事件
     _onTouchStart = ({ ...event }) => {
-        const target = event.target || event.currentTarget;
+        const target = getEventTarget(event);
         if (target === TextInputState.currentlyFocusedField()) return false;
 
         const targetInst = event._targetInst;
@@ -336,17 +289,13 @@ export default class extends Component {
         // 原因可能是系统并未判定 TextInput 获取焦点，这可能是一个 bug
         // 通常需要在 onStartShouldSetResponderCapture 返回 false 的情况下再点击一次 TextInput 才能恢复正常
         // 所以这里手动再设置一次焦点
-        const target = event.target || event.currentTarget;
+        const target = getEventTarget(event);
         TextInputState.focusTextInput(target);
 
-        const inputInfo = this._getInputInfo(target);
         const multiline = getProps(event._targetInst).multiline;
+        const inputInfo = this._getInputInfoFromEvent(event, multiline);
 
         if (multiline) {
-            if (inputInfo.text === undefined) {
-                inputInfo.text = getProps(event._targetInst).value;
-            }
-
             if (!isIOS) return;
 
             inputInfo.onFocusRequireScroll = true;
@@ -365,8 +314,7 @@ export default class extends Component {
     // onChange 在 onContentSizeChange 之前触发
     // onChange 在 onSelectionChange 之后触发
     _onChange = ({ ...event }) => {
-        const target = event.target || event.currentTarget;
-        const inputInfo = this._getInputInfo(target);
+        const inputInfo = this._getInputInfoFromEvent(event);
         inputInfo.text = event.nativeEvent.text;
     }
 
@@ -374,12 +322,8 @@ export default class extends Component {
     // onSelectionChange 在 onContentSizeChange 之前触发
     // onSelectionChange 在 onFocus 之后触发
     _onSelectionChange = ({ ...event }) => {
-        const target = event.target || event.currentTarget;
-        const inputInfo = this._getInputInfo(target);
+        const inputInfo = this._getInputInfoFromEvent(event, true);
         inputInfo.selectionEnd = event.nativeEvent.selection.end;
-        if (inputInfo.text === undefined) {
-            inputInfo.text = getProps(event._targetInst).value;
-        }
 
         if (!isIOS) return;
 
@@ -393,20 +337,11 @@ export default class extends Component {
     // - 确保 scrollToKeyboardRequest 在 onSelectionChange 之后执行
     // - 短时间内不会重复执行 onContentSizeChange，因为当一次粘贴进许多行文本时，可能会连续触发多次 onContentSizeChange
     _onContentSizeChange = debounce(({ ...event }) => {
-        const target = event.target || event.currentTarget;
-        const inputInfo = this._getInputInfo(target);
+        const inputInfo = this._getInputInfoFromEvent(event, true);
         inputInfo.width = event.nativeEvent.contentSize.width;
         inputInfo.height = event.nativeEvent.contentSize.height;
-        if (inputInfo.text === undefined) {
-            inputInfo.text = getProps(event._targetInst).value;
-        }
         this._scrollToKeyboardRequest(true);
     }, 2);
-}
-
-function getProps(targetNode) {
-    return targetNode.memoizedProps || // >= react-native 0.49
-        targetNode._currentElement.props; // <= react-native 0.48
 }
 
 function isArray(arr) {
