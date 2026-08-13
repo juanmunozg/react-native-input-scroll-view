@@ -101,7 +101,7 @@ export default class extends Component {
             keyboardOffset,
             multilineInputStyle,
             children,
-            ...otherProps,
+            ...otherProps
         } = this.props;
 
         const {
